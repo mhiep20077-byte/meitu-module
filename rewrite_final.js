@@ -1,12 +1,19 @@
 /**
  * Meitu response transformer (Fixture A -> Fixture B)
- * Target: GET https://vesdk.meitu.com/subscribe/func_list
+ * Targets:
+ *   - GET  https://vesdk.meitu.com/subscribe/func_list
+ *   - GET/POST https://api.account.meitu.com/users/show_current(.json)
+ *   - GET  https://h5.xiuxiu.meitu.com/v1/h5/vip/new_sub_detail.json
+ *   - POST https://vesdk.meitu.com/subscribe/func_limit_batch_query
  * Mode: Fail-closed (any mismatch, parse error, or unexpected schema passes through unmodified)
  */
 (function () {
   "use strict";
 
-  const TARGET_URL_RE = /^https?:\/\/vesdk\.meitu\.com\/subscribe\/func_list(?:\?|$)/i;
+  const FUNC_LIST_RE = /^https?:\/\/vesdk\.meitu\.com\/subscribe\/func_list(?:\?|$)/i;
+  const SHOW_CURRENT_RE = /^https?:\/\/api\.account\.meitu\.com\/users\/show_current(?:\.json)?(?:\?|$)/i;
+  const NEW_SUB_DETAIL_RE = /^https?:\/\/h5\.xiuxiu\.meitu\.com\/v1\/h5\/vip\/new_sub_detail\.json(?:\?|$)/i;
+  const FUNC_LIMIT_RE = /^https?:\/\/vesdk\.meitu\.com\/subscribe\/func_limit_batch_query(?:\?|$)/i;
   const STATE_B_RESPONSE = [
     {
       "id": 63034,
@@ -1051,17 +1058,165 @@
     });
   }
 
+  function patchFuncList(payload) {
+    if (!Array.isArray(payload.response) || payload.response.length === 0) {
+      return false;
+    }
+
+    for (let i = 0; i < payload.response.length; i++) {
+      if (!isValidFuncItem(payload.response[i])) {
+        return false;
+      }
+    }
+
+    // Idempotency check: if already in State B (all function_type >= 100000), pass through
+    const alreadyStateB = payload.response.every(function (item) {
+      return item.function_type >= 100000;
+    });
+    if (alreadyStateB) {
+      return false;
+    }
+
+    // Verify source looks like State A (all function_type < 100000) before transforming
+    const isStateA = payload.response.every(function (item) {
+      return item.function_type < 100000;
+    });
+    if (!isStateA) {
+      return false;
+    }
+
+    payload.response = cloneStateB();
+    return true;
+  }
+
+  function patchShowCurrent(payload) {
+    const vip =
+      payload &&
+      payload.response &&
+      payload.response.user &&
+      payload.response.user.vip;
+    if (!vip || typeof vip !== "object" || Array.isArray(vip)) {
+      return false;
+    }
+
+    let changed = false;
+    if (vip.xiuxiu_vip !== 1) {
+      vip.xiuxiu_vip = 1;
+      changed = true;
+    }
+
+    if (Array.isArray(vip.list)) {
+      for (let i = 0; i < vip.list.length; i++) {
+        const item = vip.list[i];
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          if (item.status !== 1) {
+            item.status = 1;
+            changed = true;
+          }
+          if (typeof item.icon === "string" && /xiuxiu\.png/i.test(item.icon)) {
+            item.icon = item.icon.replace(/xiuxiu\.png/i, "xiuxiu_10_try.png");
+            changed = true;
+          }
+        }
+      }
+    }
+
+    return changed;
+  }
+
+  function patchNewSubDetail(payload) {
+    if (!payload.data || typeof payload.data !== "object" || Array.isArray(payload.data)) {
+      payload.data = {};
+    }
+
+    const patch = {
+      vip_type: 1,
+      old_vip_type: 4,
+      is_expire: 0,
+      expire_days: -8,
+      valid_time: 1796493860,
+      invalid_time: 1797177599,
+      renew: 2,
+      sub_biz_type: 0
+    };
+
+    let changed = false;
+    const keys = Object.keys(patch);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (payload.data[k] !== patch[k]) {
+        payload.data[k] = patch[k];
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+
+  function patchLimitNode(node) {
+    if (!node || typeof node !== "object") {
+      return false;
+    }
+    let changed = false;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        if (patchLimitNode(node[i])) {
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    if ("limit_flag" in node || "limit_type" in node || "func_type" in node) {
+      if (node.limit_flag !== 0) {
+        node.limit_flag = 0;
+        changed = true;
+      }
+      if (node.limit_type !== 1) {
+        node.limit_type = 1;
+        changed = true;
+      }
+      if (node.total_num !== -1) {
+        node.total_num = -1;
+        changed = true;
+      }
+      if (node.free_num !== -1) {
+        node.free_num = -1;
+        changed = true;
+      }
+    }
+
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const child = node[keys[i]];
+      if (child && typeof child === "object") {
+        if (patchLimitNode(child)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   try {
     // 1. Validate runtime objects
     if (typeof $response === "undefined" || !$response || typeof $response.body !== "string" || $response.body.length === 0) {
       return failClosed();
     }
 
-    // 2. Validate request URL (fail-closed if URL is present and does not match target)
-    if (typeof $request !== "undefined" && $request && typeof $request.url === "string") {
-      if (!TARGET_URL_RE.test($request.url)) {
-        return failClosed();
-      }
+    // 2. Validate request URL (fail-closed if URL is missing or does not match any target)
+    const url = (typeof $request !== "undefined" && $request && typeof $request.url === "string") ? $request.url : "";
+    if (!url) {
+      return failClosed();
+    }
+
+    const isFuncList = FUNC_LIST_RE.test(url);
+    const isShowCurrent = SHOW_CURRENT_RE.test(url);
+    const isNewSubDetail = NEW_SUB_DETAIL_RE.test(url);
+    const isFuncLimit = FUNC_LIMIT_RE.test(url);
+
+    if (!isFuncList && !isShowCurrent && !isNewSubDetail && !isFuncLimit) {
+      return failClosed();
     }
 
     // 3. Parse JSON body
@@ -1070,35 +1225,21 @@
       return failClosed();
     }
 
-    // 4. Validate expected response array schema
-    if (!Array.isArray(payload.response) || payload.response.length === 0) {
+    // 4. Route & patch per endpoint
+    let changed = false;
+    if (isFuncList) {
+      changed = patchFuncList(payload);
+    } else if (isShowCurrent) {
+      changed = patchShowCurrent(payload);
+    } else if (isNewSubDetail) {
+      changed = patchNewSubDetail(payload);
+    } else if (isFuncLimit) {
+      changed = patchLimitNode(payload);
+    }
+
+    if (!changed) {
       return failClosed();
     }
-
-    for (let i = 0; i < payload.response.length; i++) {
-      if (!isValidFuncItem(payload.response[i])) {
-        return failClosed();
-      }
-    }
-
-    // 5. Idempotency check: if already in State B (all function_type >= 100000), pass through
-    const alreadyStateB = payload.response.every(function (item) {
-      return item.function_type >= 100000;
-    });
-    if (alreadyStateB) {
-      return failClosed();
-    }
-
-    // 6. Verify source looks like State A (all function_type < 100000) before transforming
-    const isStateA = payload.response.every(function (item) {
-      return item.function_type < 100000;
-    });
-    if (!isStateA) {
-      return failClosed();
-    }
-
-    // 7. Transform only payload.response, preserving meta and all unrelated fields
-    payload.response = cloneStateB();
 
     const outBody = JSON.stringify(payload);
     if (typeof outBody !== "string" || outBody.length === 0) {
