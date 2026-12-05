@@ -1090,22 +1090,45 @@
   }
 
   function patchShowCurrent(payload) {
-    const vip =
+    const user =
       payload &&
       payload.response &&
-      payload.response.user &&
-      payload.response.user.vip;
-    if (!vip || typeof vip !== "object" || Array.isArray(vip)) {
+      payload.response.user;
+    if (!user || typeof user !== "object" || Array.isArray(user)) {
       return false;
     }
 
     let changed = false;
+    if (!user.vip || typeof user.vip !== "object" || Array.isArray(user.vip)) {
+      user.vip = {
+        xiuxiu_vip: 1,
+        list: [
+          {
+            app_id: 18,
+            icon: "https://account.meitu.com/static/image/xiuxiu_10_try.png",
+            status: 1
+          }
+        ]
+      };
+      return true;
+    }
+
+    const vip = user.vip;
     if (vip.xiuxiu_vip !== 1) {
       vip.xiuxiu_vip = 1;
       changed = true;
     }
 
-    if (Array.isArray(vip.list)) {
+    if (!Array.isArray(vip.list) || vip.list.length === 0) {
+      vip.list = [
+        {
+          app_id: 18,
+          icon: "https://account.meitu.com/static/image/xiuxiu_10_try.png",
+          status: 1
+        }
+      ];
+      changed = true;
+    } else {
       for (let i = 0; i < vip.list.length; i++) {
         const item = vip.list[i];
         if (item && typeof item === "object" && !Array.isArray(item)) {
@@ -1238,6 +1261,7 @@
     }
 
     if (!changed) {
+      console.log("[meitu_patch] skip (unchanged): " + url.split("?")[0]);
       return failClosed();
     }
 
@@ -1246,8 +1270,10 @@
       return failClosed();
     }
 
+    console.log("[meitu_patch] patched: " + url.split("?")[0] + " (" + outBody.length + " bytes)");
     $done({ body: outBody });
-  } catch (_err) {
+  } catch (err) {
+    console.log("[meitu_patch] error: " + err);
     return failClosed();
   }
 })();
